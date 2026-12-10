@@ -120,14 +120,38 @@ def _rewrite_npm_wrapper(command: List[str], env: Dict[str, str]) -> List[str]:
 
 def _extract_result_json(stdout: str) -> Optional[Dict[str, Any]]:
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    legacy_fallback: Optional[Dict[str, Any]] = None
     for line in reversed(lines):
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict):
+        if not isinstance(parsed, dict):
+            continue
+        if parsed.get("type") == "result":
             return parsed
-    return None
+        # Backward compatibility for the former --output-format json envelope.
+        if "type" not in parsed and "result" in parsed and legacy_fallback is None:
+            legacy_fallback = parsed
+    return legacy_fallback
+
+
+def _partial_text_from_stream_event(line: str) -> str:
+    """Return text from a Claude stream-json content-block delta, if present."""
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(message, dict) or message.get("type") != "stream_event":
+        return ""
+    event = message.get("event")
+    if not isinstance(event, dict) or event.get("type") != "content_block_delta":
+        return ""
+    delta = event.get("delta")
+    if not isinstance(delta, dict) or delta.get("type") != "text_delta":
+        return ""
+    text = delta.get("text")
+    return text if isinstance(text, str) else ""
 
 
 def _build_command(args: argparse.Namespace) -> List[str]:
@@ -135,7 +159,9 @@ def _build_command(args: argparse.Namespace) -> List[str]:
         "claude",
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--include-partial-messages",
+        "--verbose",
         "--permission-mode",
         args.permission_mode,
     ]
