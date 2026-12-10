@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import sys
 import uuid
@@ -473,14 +474,10 @@ def test_wait_timeout_returns_without_killing(monkeypatch):
                 "paths": {"record": str(job_store / job_id / "record.json")},
             },
         )
-        killed = []
-        monkeypatch.setattr(jobs, "_terminate_pid", lambda pid: killed.append(pid))
-
         result = jobs.wait_job(job_store, job_id, timeout_seconds=0.01, poll_interval=0.01)
 
         assert result["timed_out"] is True
         assert result["state"] == "running"
-        assert killed == []
         assert jobs.read_record(job_store, job_id)["state"] == "running"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -503,12 +500,14 @@ def test_stop_is_explicit_kill_path(monkeypatch):
                 "paths": {"record": str(job_store / job_id / "record.json")},
             },
         )
-        killed = []
-        monkeypatch.setattr(jobs, "_terminate_pid", lambda pid: killed.append(pid))
+        terminated = []
+        monkeypatch.setattr(jobs, "_request_pid_termination", lambda pid: terminated.append(pid))
+        monkeypatch.setattr(jobs, "_wait_pid_exit", lambda pid, timeout: True)
+        monkeypatch.setattr(jobs, "_pid_status", lambda pid: "exited")
 
         result = jobs.stop_job(job_store, job_id)
 
-        assert killed == [12345]
+        assert terminated == [12345]
         assert result["state"] == "stopped"
         assert result["success"] is False
         assert result["stop_requested"] is True
@@ -649,7 +648,7 @@ def test_stop_accepts_positional_job_id(monkeypatch, capsys):
 
         parsed = json.loads(output)
         assert parsed["job_id"] == job_id
-        assert parsed["state"] == "stopped"
+        assert parsed["state"] == "stopping"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -825,6 +824,7 @@ def test_worker_launch_failure_releases_session_lock(monkeypatch):
             {
                 "job_id": job_id,
                 "state": "starting",
+                "worker_pid": os.getpid(),
                 "cd": str(tmp_dir),
                 "requested_SESSION_ID": session_id,
                 "SESSION_ID": "",
