@@ -1,110 +1,75 @@
 # delegating-with-claude
 
-Higher-level delegation workflow for Claude from Codex.
+Prepare a compact handoff from Codex's current context, then run a Claude task as an asynchronous job. [SKILL.md](SKILL.md) describes when to use the workflow and how to compose the handoff. The wrapper and its Claude CLI transport are both included in this repository.
 
-This skill sits above `collaborating-with-claude` and answers one specific problem:
+## Quick start
 
-How do you make Codex automatically prepare a compact structured handoff before delegating to Claude?
-
-## What It Changes
-
-Instead of calling Claude with ad-hoc `--context` text, this skill standardizes the flow:
-
-1. Codex synthesizes the current known context.
-2. Codex maps it into a fixed structured handoff.
-3. Codex calls the delegate wrapper with an explicit subcommand.
-
-## Recommended Structured Fields
-
-- `summary`
-- `relevant_files`
-- `findings`
-- `constraints`
-- `next_step`
-
-Optional:
-
-- `repo_facts`
-- `open_questions`
-
-## Delegate Entrypoint
-
-This skill is self-contained. Run the delegate wrapper explicitly with Python and a subcommand:
-
-- `python scripts/claude_delegate.py start` to create an async delegation job
-- `python scripts/claude_delegate.py status` to inspect local job state
-- `python scripts/claude_delegate.py wait` to wait for a job without making wait timeout kill it
-- `python scripts/claude_delegate.py stop` to explicitly terminate a job
-- `python scripts/claude_delegate.py resume` to continue an existing Claude session as an async job
-
-Never execute `scripts/claude_delegate.py` directly, including for `--help` smoke checks. On Windows, direct `.py` execution can exit without useful stdout depending on file association behavior.
-
-It also ships `scripts/claude_bridge.py` as an internal Claude CLI transport used by the delegate wrapper. Call the bridge directly only for low-level diagnostics, such as checking whether Claude CLI launch, stdin transport, or JSON response parsing works without the structured handoff layer.
-
-The high-level delegate wrapper is async-only. The old no-subcommand invocation and the former synchronous `run` command are intentionally removed. For normal delegation, use `start/status/wait/stop/resume`; for a one-shot flow, call `start` and then `wait`.
-
-Async job semantics:
-
-- `start` returns a local `job_id` and persists prompt, handoff, stdout, stderr, and job metadata.
-- `status` reads local job state only; it does not contact Claude.
-- `wait --timeout <seconds>` only stops waiting and reports `timed_out`; it never kills the job.
-- `stop` is the only user-facing command that terminates a running job.
-- `status`, `wait`, and `stop` accept either positional job ids (`wait <job_id>`) or `--job-id <job_id>`.
-- `resume --SESSION_ID <id>` starts an async resume job and refuses to run when the same session already has a running job.
-- `start/resume --notify-file <path>` writes a terminal-state JSON payload when the job finishes.
-- `start/resume --notify-command <json-argv>` runs a completion hook after the job finishes; the same JSON payload is sent on stdin.
-
-`--timeout-seconds` belongs to `scripts/claude_bridge.py` diagnostics, not to the high-level delegate wrapper. Async jobs use `wait --timeout` instead; when that wait times out, the Claude job keeps running until it finishes or `stop` is called.
-Use `--model <model>` and `--effort <low|medium|high|xhigh|max>` only when the user explicitly asks for those overrides.
-
-## Why A Separate Skill
-
-The delegate wrapper can transport context, but it cannot infer Codex's internal working context on its own.
-
-That synthesis step must live in skill instructions, because the model has to decide:
-
-- what is already known
-- what is worth handing off
-- what should be omitted
-
-## Minimal Example
+From this repository or the installed skill directory, render a handoff locally:
 
 ```bash
-python scripts/claude_delegate.py --help
+python scripts/claude_delegate.py start --cd . --context-summary "The wrapper exposes asynchronous job commands." --context-file-ref "scripts/claude_delegate.py :: command entry point" --context-next-step "Summarize the available job commands." --preview-handoff --PROMPT "Describe the command interface."
 ```
 
-```bash
-python scripts/claude_delegate.py start \
-  --cd "/project" \
-  --context-summary "Short high-confidence summary." \
-  --context-file-ref "src/app.ts :: entry point" \
-  --context-finding "Concrete known conclusion." \
-  --context-constraint "Keep API unchanged." \
-  --context-next-step "Specific next action." \
-  --PROMPT "Do the next task."
-```
+`--preview-handoff` prints the rendered prompt and exits before creating a job or launching Claude. Add `--save-handoff ".tmp/claude-handoff.txt"` to write a copy during preview. On its own, `--save-handoff` writes the file and then proceeds with delegation.
+
+Pass the script to a working Python interpreter, including for `--help`. On Windows, direct execution of a `.py` file depends on its file association. Use `--cd` to select the Claude task's workspace. The examples use the current directory.
+
+## Starting and managing jobs
+
+Keep solution, code, and release reviews in the main Codex thread unless the user separately and explicitly authorizes an external Claude or Opus review. A request to use more subagents does not grant that authorization.
+
+After the user authorizes the code review in this example, run:
 
 ```bash
-python scripts/claude_delegate.py start \
-  --cd "/project" \
-  --context-summary "Short high-confidence summary." \
-  --effort high \
-  --notify-file ".tmp/claude-job-done.json" \
-  --context-next-step "Specific next action." \
-  --PROMPT "Review the current plan."
+python scripts/claude_delegate.py start --cd . --permission-mode plan --context-file-ref "scripts/claude_jobs.py :: job completion handling" --context-review-item "Check whether stopping a job can duplicate its completion notification." --notify-file ".tmp/claude-job-done.json" --PROMPT "Review the specified behavior and report your findings without editing files."
 ```
+
+The wrapper defaults to Claude's `bypassPermissions` mode for automation. Choose a permission mode suited to the authorized task and pass `--permission-mode plan` for a read-only review. Claude CLI applies its permission mode separately from instructions in `--PROMPT` and `--context-constraint`. Those instructions describe the requested behavior. Use `--model` and `--effort` only when the user explicitly requests those overrides. Supported effort values are `low`, `medium`, `high`, `xhigh`, and `max`.
+
+`start` returns a local `job_id` and paths for the saved prompt, handoff, logs, and job record. Its `success` means the job was launched. Check the job record for the Claude result. Replace `<job_id>` with the returned ID and `<session_id>` with the Claude `SESSION_ID` from the job record:
 
 ```bash
 python scripts/claude_delegate.py status "<job_id>"
 python scripts/claude_delegate.py wait "<job_id>" --timeout 60
-python scripts/claude_delegate.py stop "<job_id>"
-python scripts/claude_delegate.py resume --SESSION_ID "<session_id>" --cd "/project" --PROMPT "Report progress."
+python scripts/claude_delegate.py resume --SESSION_ID "<session_id>" --cd . --permission-mode plan --PROMPT "Clarify your previous finding without editing files."
 ```
 
-Notification contract:
+- `status` reads local job records and can show streamed `agent_messages`. When `agent_messages_partial` is `true`, the text is incomplete and can remain partial after a failure or stop. Omit the job ID to list local jobs.
+- `wait --timeout <seconds>` can return `timed_out: true` while the job continues. Check again with `status` or `wait`. To terminate a job intentionally, use `python scripts/claude_delegate.py stop "<job_id>"`. If it returns `state: stopping`, keep checking with `status` or `wait` until the job reaches a terminal state.
+- `resume` creates a new job for an existing Claude session and refuses a resume while that session already has a running job in the same job store. It sends the new `--PROMPT` by default. Add `--context-on-resume` when you need to send a refreshed handoff.
+- `status`, `wait`, and `stop` accept the job ID either as a positional argument or as `--job-id <id>`. All five commands accept `--job-store <path>`. Use the same store throughout. The default is `.claude-delegate-jobs` beside the wrapper's skill files.
 
-- `notify-file` is the simplest main-thread signal: watch or poll the file and then call `status` or `wait` for the full record.
-- `notify-command` should be passed as a JSON argv array such as `["python","scripts/on_done.py"]`; it runs with `shell=False`.
-- The hook receives JSON on stdin with `job_id`, `state`, `success`, `SESSION_ID`, `agent_messages`, `error`, `paths`, and `options`.
-- Notification is terminal-state only and idempotent through `notification_sent_at` in the job record.
-- On Windows, include the executable extension or pass an absolute path for `.cmd` / `.bat` hook scripts.
+The wrapper takes an explicit subcommand and runs jobs asynchronously. For a one-shot call, use `start` followed by `wait`. For synchronous diagnostics of Claude CLI launch, stdin, or JSON parsing, use `python scripts/claude_bridge.py --help` to find the bundled transport's interface, including `--timeout-seconds`.
+
+## Completion and notifications
+
+Check for a terminal `state` of `succeeded`, `failed`, or `stopped`. Read `success`, `agent_messages`, `agent_messages_partial`, and `error` before using the result. Use `paths` to inspect saved stdout, stderr, and the worker log when diagnosing a failure.
+
+Use `--notify-file <path>` with `start` or `resume` to write a terminal-state JSON payload to a file for a caller to watch or poll. A relative `--notify-file` path is resolved against the directory where you run the wrapper. Use `--notify-command <argv>` to run a completion hook. Prefer a JSON argument array such as `["python","scripts/on_done.py"]` with a hook you provide. The hook runs in the job's `--cd` directory with `shell=False` and receives the same JSON on stdin. It has a 30-second default timeout that `--notify-timeout-seconds` can override. On Windows, use a resolvable executable name with its extension or an absolute path for a `.cmd` or `.bat` hook. Notifications do not automatically wake the current Codex chat.
+
+The payload contains `job_id`, `state`, `success`, `SESSION_ID`, `requested_SESSION_ID`, `agent_messages`, `agent_messages_partial`, `error`, `paths`, `finished_at`, and `options`.
+
+The job record's `notification_claimed_at` prevents duplicate notification attempts. `notification_sent_at` marks the end of the attempt, including attempts with delivery failures. Read `notification_errors` in the job record for file or hook errors. A job can reach terminal state before notification delivery finishes. Use `status` to check the job and, if delivery matters, check the destination and the notification fields.
+
+## Updating an installed copy
+
+Codex can load the skill from an installation directory separate from your development checkout. Before syncing, find the path of the `SKILL.md` the target Codex session uses. Inspect the checkout and installed paths for symlinks or junctions and compare their targets. If both paths refer to the same files, changes are already shared.
+
+For separate copies, review the source changes and compare the installed files with their source counterparts. Preserve any intended installation-specific changes. Use the installation manager for managed copies. For an unpacked copy and a documentation-only update, copy only the reviewed `README.md` and `SKILL.md`. Leave `.claude-delegate-jobs` and other local state in place. For an update that changes behavior, use matching versions of the documentation and the bundled scripts.
+
+For a manual sync in PowerShell, run from the checkout after confirming the active installation path. Review the hash output and inspect any differences before copying:
+
+```powershell
+$installedSkill = (Resolve-Path -LiteralPath (Read-Host 'Installed delegating-with-claude directory')).Path
+Get-Item -LiteralPath $installedSkill | Select-Object FullName, LinkType, Target
+Get-FileHash -LiteralPath @('README.md', 'SKILL.md', (Join-Path $installedSkill 'README.md'), (Join-Path $installedSkill 'SKILL.md'))
+```
+
+After reviewing the differences, copy the two files and compare their hashes again:
+
+```powershell
+Copy-Item -LiteralPath @('README.md', 'SKILL.md') -Destination $installedSkill
+Get-FileHash -LiteralPath @('README.md', 'SKILL.md', (Join-Path $installedSkill 'README.md'), (Join-Path $installedSkill 'SKILL.md'))
+```
+
+From the installed directory, run `python scripts/claude_delegate.py --help` and repeat the quick-start preview. Both commands run locally without launching Claude. If Codex has already loaded the old skill instructions, start a fresh session and confirm it lists the expected installed `SKILL.md` path.

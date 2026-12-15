@@ -1,5 +1,7 @@
 # Async Delegate Jobs Harness
 
+This run was pushed to `origin/codex/async-delegate-jobs` and is included in `origin/main`. See the [publish record](publish-record.md) and the [run status](CURRENT.md).
+
 ## Step S0. Task Brief
 
 Goal:
